@@ -52,6 +52,11 @@ dev = [
     "ruff>=0.1.0",
     "mypy>=1.5.0",
 ]
+# PANNs CNN14 embedder for audio ad detection. Install torch from conda first
+# (see README) so this extra does not replace that build.
+ads = [
+    "panns-inference>=0.1.0",
+]
 
 [tool.black]
 line-length = 100

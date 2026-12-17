@@ -60,7 +60,7 @@ python scripts/init_db.py
 # Production path (PostgreSQL): alembic-managed migrations
 alembic upgrade head
 ```
-The `parts` table was added in revision `002` — run one of the above before processing any new episode after pulling.
+The `parts` table was added in revision `002` and `ad_intervals` in revision `004` — run one of the above before processing any new episode after pulling.
 
 **Code quality:**
 ```bash
@@ -74,16 +74,13 @@ mypy src/
 **Israeli Talk Show Analyzer** — Daily automated recording, transcription, and analysis of Israeli radio talk shows (Galatz, 103FM, Kan Reshet Bet). Pipeline (order is enforced by `PipelineOrchestrator.STEPS`):
 
 1. **record** — ffmpeg captures audio from 3 stations
-2. **transcribe** — Faster-Whisper (Hebrew) + Pyannote diarization → `TranscriptionResult`
-3. **identify_speakers** — `UnifiedSpeakerIdentifier` resolves each diarization label to a Person (host/guest/caller/unknown) via cross-speaker LLM analysis
-4. **resolve_hosts** — `HostResolver` matches identified hosts against the day's station schedule (scraped per-station) and flags substitutes / missing regulars
-5. **structural_segment** — `segment_into_parts()` groups the transcript into structural Parts (`interview` / `host_talk` / reserved: `news`/`jingle`/`commercial` / `unknown`) using role labels + a windowed classifier. Persists `parts` rows.
-6. **thematic** — `ThematicAnalyzer.analyze_part()` runs the 3-stage topic-first analysis *per part* (so unrelated interviews don't get merged); falls back to whole-transcript `analyze()` when no parts exist.
-7. **store** — Persists topic analyses + per-speaker insights + hate-speech incidents.
-
-Additional analyzers (called outside the orchestrator for now):
-- `NamedQAExtractor` — extracts Q&A pairs from interview parts
-- `SpeakerPartAnalyzer` — per-(part, speaker) hate scoring + stance summary
+2. **detect_ads** — optional audio ad detector (AdSkipper). Off unless `AD_DETECTION_ENABLED=true`. Persists `ad_intervals`. In `exclude` mode those spans are not sent to Whisper; in `mark` mode the full file is transcribed and segments that fall mostly inside an ad are dropped. PSAs and sponsored news intros count as ads; station IDs and promos do not. Thresholds stay at the deployed hysteresis (enter 0.97 for 2 s, exit 0.728 for 4 s) so show content is rarely cut. Missing weights skip the step instead of failing the episode.
+3. **transcribe** — Faster-Whisper (Hebrew) + Pyannote diarization → `TranscriptionResult`
+4. **chunk_analyze** — acoustic speaker merge, per-chunk speaker/part/topic calls, structural parts, then thematic stages 2–3. Persists `parts` rows.
+5. **deferred_resolve** — second pass that names speakers still marked unknown
+6. **resolve_hosts** — `HostResolver` matches identified hosts against the day's station schedule and flags substitutes / missing regulars
+7. **enrich_parts** — `SpeakerPartAnalyzer` (hate score + stance) and `NamedQAExtractor` (Q&A pairs) on content parts
+8. **store** — Persists topic analyses + per-speaker insights + hate-speech incidents
 
 ## Architecture & Key Modules
 
@@ -97,6 +94,7 @@ Additional analyzers (called outside the orchestrator for now):
   - `capture.py` — `record_station(station, output_path, duration_seconds)` via ffmpeg with custom Referer/User-Agent headers (bypasses geo-blocking)
   - `downloader.py` — `download_episode(url, output_path, ...)` downloads a recorded episode from any URL; uses ffmpeg by default (supports HLS/RTMP/direct files), falls back to plain HTTP
   - `streams.py` — Registry of Galatz, Kan Bet, 103FM with health checks
+- **`ads/`** — AdSkipper port: frozen PANNs CNN14 embeddings, logistic regression (`ad_clf.pkl`), hysteresis, optional Shazam-style fingerprint library (`fp_library.pkl`). Weights are external paths, never committed. See README "Advertisement detection".
 - **`analysis/`** — All post-transcription analyzers
   - `structural_segmenter.py` — `Part` dataclass + `segment_into_parts()` (host/guest role + windowed classifier)
   - `thematic_analyzer.py` — 3-stage topic-first intelligence; `analyze_part()` runs per-Part, `analyze()` kept for whole-transcript backwards compat
@@ -112,7 +110,7 @@ Additional analyzers (called outside the orchestrator for now):
   - `streams.py`, `capture.py`, `downloader.py` — see file headers
   - `schedules/` — per-station weekly schedule scrapers. `base.py` defines `ScheduleProvider` ABC + `get_scheduled_show()`. Currently implemented: `fm103.py` (103FM). Galatz blocked by Incapsula, Kan Bet returns 403 — both pending.
 - **`dashboard/`** — Streamlit multi-page app (Overview, Episodes, Guests, Topics, Sentiment, **Parts Timeline**)
-- **`pipeline/`** — `PipelineOrchestrator` with checkpoint-based recovery. STEPS = `["record", "transcribe", "identify_speakers", "resolve_hosts", "structural_segment", "thematic", "store"]`. New steps reload state from DB on resume (see `_load_resolved_speakers`, `_load_parts`).
+- **`pipeline/`** — `PipelineOrchestrator` with checkpoint-based recovery. STEPS = `["record", "detect_ads", "transcribe", "chunk_analyze", "deferred_resolve", "resolve_hosts", "enrich_parts", "store"]`. `detect_ads` is a no-op unless enabled. New steps reload state from DB on resume (see `_load_resolved_speakers`, `_load_parts`, `_load_ad_intervals`).
 - **`models/`** — SQLAlchemy ORM. New: `PartORM` (table `parts`).
 - **`db.py`** — SQLAlchemy engine + session management
 

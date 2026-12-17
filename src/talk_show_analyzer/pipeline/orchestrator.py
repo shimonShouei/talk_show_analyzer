@@ -9,9 +9,22 @@ from typing import Any, Callable
 from loguru import logger
 from sqlalchemy.orm import Session
 
+from talk_show_analyzer.ads import AdInterval, detect_ads_in_file
+from talk_show_analyzer.ads.errors import AdDetectionUnavailable
+from talk_show_analyzer.ads.exclude import transcribe_excluding_ads
+from talk_show_analyzer.ads.transcript import filter_transcript, write_transcript_json
 from talk_show_analyzer.config import settings
 from talk_show_analyzer.db import get_session
-from talk_show_analyzer.models import Episode, PartORM, PipelineRun, SpeakerIdentity, Station, Segment, Person
+from talk_show_analyzer.models import (
+    AdIntervalORM,
+    Episode,
+    PartORM,
+    PipelineRun,
+    SpeakerIdentity,
+    Station,
+    Segment,
+    Person,
+)
 from talk_show_analyzer.recorder import record_station
 from talk_show_analyzer.transcription import Transcriber
 from talk_show_analyzer.analysis import ThematicAnalyzer
@@ -65,6 +78,7 @@ class PipelineOrchestrator:
 
     STEPS = [
         "record",
+        "detect_ads",
         "transcribe",
         "chunk_analyze",
         "deferred_resolve",
@@ -136,17 +150,28 @@ class PipelineOrchestrator:
         # Run pipeline steps
         try:
             # Step 1: Record
-            audio_path = self._run_step_with_checkpoint(
+            recorded_path = self._run_step_with_checkpoint(
                 episode_id,
                 "record",
                 lambda: self._step_record(station, audio_path, duration_seconds),
             )
+            if recorded_path is not None:
+                audio_path = recorded_path
 
-            # Step 2: Transcribe
+            # Step 2: Ad intervals (no-op unless AD_DETECTION_ENABLED)
+            ad_intervals = self._run_step_with_checkpoint(
+                episode_id,
+                "detect_ads",
+                lambda: self._step_detect_ads(episode_id, audio_path),
+            )
+            if ad_intervals is None:
+                ad_intervals = self._load_ad_intervals(episode_id)
+
+            # Step 3: Transcribe, skipping or flagging ad spans when detection ran
             transcript = self._run_step_with_checkpoint(
                 episode_id,
                 "transcribe",
-                lambda: self._step_transcribe(audio_path),
+                lambda: self._step_transcribe(audio_path, ad_intervals),
             )
 
             # Step 3: Unified chunk analysis (speaker ID + structural parts + topics)
@@ -277,8 +302,17 @@ class PipelineOrchestrator:
             logger.info(f"Created episode record: id={episode_id}\n")
 
         try:
+            ad_intervals = self._run_step_with_checkpoint(
+                episode_id,
+                "detect_ads",
+                lambda: self._step_detect_ads(episode_id, audio_path),
+            )
+            if ad_intervals is None:
+                ad_intervals = self._load_ad_intervals(episode_id)
             transcript = self._run_step_with_checkpoint(
-                episode_id, "transcribe", lambda: self._step_transcribe(audio_path)
+                episode_id,
+                "transcribe",
+                lambda: self._step_transcribe(audio_path, ad_intervals),
             )
             chunk_result = self._run_step_with_checkpoint(
                 episode_id,
@@ -688,15 +722,103 @@ class PipelineOrchestrator:
             raise RuntimeError(f"Failed to record from {station}")
         return output_path
 
-    def _step_transcribe(self, audio_path: Path) -> TranscriptionResult:
-        """Transcribe audio."""
+    def _step_detect_ads(self, episode_id: int, audio_path: Path) -> list[AdInterval]:
+        """Find advertisement intervals on the recording and persist them.
+
+        Disabled by default. A missing classifier, fingerprint library, or
+        optional dependency does not fail the episode: detection is skipped
+        and transcription sees an empty interval list.
+        """
+        if not settings.ad_detection_enabled:
+            logger.info("Ad detection disabled; transcription will include the full recording")
+            self._persist_ad_intervals(episode_id, [])
+            return []
+        try:
+            intervals = detect_ads_in_file(audio_path)
+        except AdDetectionUnavailable as exc:
+            logger.warning(f"Ad detection unavailable ({exc}); continuing without filtering")
+            self._persist_ad_intervals(episode_id, [])
+            return []
+        total = sum(iv.duration for iv in intervals)
+        logger.info(f"Detected {len(intervals)} ad interval(s), {total:.1f}s total")
+        for iv in intervals:
+            logger.info(f"  ad {iv.start:.1f}–{iv.end:.1f}s ({iv.duration:.1f}s)")
+        self._persist_ad_intervals(episode_id, intervals)
+        return intervals
+
+    def _persist_ad_intervals(self, episode_id: int, intervals: list[AdInterval]) -> None:
+        """Replace any stored ad intervals for this episode."""
+        with get_session() as session:
+            session.query(AdIntervalORM).filter_by(episode_id=episode_id).delete()
+            for iv in intervals:
+                session.add(
+                    AdIntervalORM(
+                        episode_id=episode_id,
+                        start_seconds=iv.start,
+                        end_seconds=iv.end,
+                    )
+                )
+            session.commit()
+        logger.info(f"Persisted {len(intervals)} ad interval(s) for episode {episode_id}")
+
+    def _load_ad_intervals(self, episode_id: int) -> list[AdInterval]:
+        """Reload ad intervals when the detect_ads checkpoint was already done."""
+        with get_session() as session:
+            rows = (
+                session.query(AdIntervalORM)
+                .filter_by(episode_id=episode_id)
+                .order_by(AdIntervalORM.start_seconds)
+                .all()
+            )
+            intervals = [AdInterval(start=row.start_seconds, end=row.end_seconds) for row in rows]
+        logger.info(f"Reloaded {len(intervals)} ad interval(s) for episode {episode_id}")
+        return intervals
+
+    def _step_transcribe(
+        self, audio_path: Path, ad_intervals: list[AdInterval] | None = None
+    ) -> TranscriptionResult:
+        """Transcribe audio, optionally excluding or flagging ad intervals.
+
+        ``exclude`` (the default when detection is on) does not send ad audio
+        to Whisper. ``mark`` transcribes the whole file, then drops segments
+        that lie mostly inside an ad so later analysis stays on show content.
+        With no intervals this is the original full-file transcription.
+        """
         logger.info(f"Transcribing {audio_path}...")
-        transcript = self.transcriber.transcribe_file(
-            audio_path,
-            output_json=audio_path.parent / f"{audio_path.stem}_transcript.json",
-            language="he",
+        intervals = list(ad_intervals or [])
+        output_json = audio_path.parent / f"{audio_path.stem}_transcript.json"
+        if not intervals:
+            return self.transcriber.transcribe_file(
+                audio_path,
+                output_json=output_json,
+                language="he",
+            )
+
+        mode = settings.ad_detection_mode
+        if mode == "mark":
+            logger.info(
+                f"Ad detection mode=mark: transcribing the full file, then dropping "
+                f"segments inside {len(intervals)} ad interval(s)"
+            )
+            full = self.transcriber.transcribe_file(audio_path, language="he")
+            filtered = filter_transcript(
+                full, intervals, drop_overlap=settings.ad_segment_drop_overlap
+            )
+            write_transcript_json(output_json, filtered, intervals)
+            logger.info(f"Saved transcript to: {output_json}")
+            return filtered
+
+        logger.info(
+            f"Ad detection mode=exclude: transcribing outside {len(intervals)} ad interval(s)"
         )
-        return transcript
+        return transcribe_excluding_ads(
+            self.transcriber,
+            audio_path,
+            intervals,
+            language="he",
+            output_json=output_json,
+            drop_overlap=settings.ad_segment_drop_overlap,
+        )
 
     def _step_identify_speakers(
         self, transcript: TranscriptionResult, content_segments: list, episode_id: int

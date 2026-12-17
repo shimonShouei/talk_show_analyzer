@@ -68,6 +68,9 @@ class Episode(Base):
     pipeline_runs: Mapped[List["PipelineRun"]] = relationship(
         "PipelineRun", back_populates="episode", cascade="all, delete-orphan"
     )
+    ad_intervals: Mapped[List["AdIntervalORM"]] = relationship(
+        "AdIntervalORM", back_populates="episode", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         Index("idx_episode_station_recorded", "station_id", "recorded_at"),
@@ -471,6 +474,39 @@ class PartORM(Base):
         )
 
 
+class AdIntervalORM(Base):
+    """One advertisement interval detected on the episode audio.
+
+    Produced by the optional ``detect_ads`` pipeline step (AdSkipper) before
+    transcription. Times are seconds on the original recording. Downstream
+    transcription either skips these spans (``exclude``) or drops transcript
+    segments that fall mostly inside them (``mark``).
+    """
+
+    __tablename__ = "ad_intervals"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    episode_id: Mapped[int] = mapped_column(ForeignKey("episodes.id"), nullable=False)
+    start_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    end_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+
+    episode: Mapped["Episode"] = relationship("Episode", back_populates="ad_intervals")
+
+    __table_args__ = (
+        Index("idx_ad_intervals_episode", "episode_id"),
+    )
+
+    @property
+    def duration(self) -> float:
+        return self.end_seconds - self.start_seconds
+
+    def __repr__(self) -> str:
+        return (
+            f"<AdIntervalORM ep={self.episode_id} "
+            f"{self.start_seconds:.1f}-{self.end_seconds:.1f}s>"
+        )
+
+
 __all__ = [
     "Base",
     "Station",
@@ -488,4 +524,5 @@ __all__ = [
     "HateSpeechIncidentORM",
     "SpeakerInsightORM",
     "PartORM",
+    "AdIntervalORM",
 ]

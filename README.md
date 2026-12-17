@@ -18,11 +18,12 @@ Automated daily recording, transcription, and analysis of Israeli radio talk sho
 ```
 [Cron 05:50 IST]
    → [record]            ffmpeg captures stream
-   → [transcribe]        Faster-Whisper + Pyannote diarization
-   → [identify_speakers] UnifiedSpeakerIdentifier (cross-speaker LLM)
+   → [detect_ads]        optional AdSkipper intervals (off unless enabled)
+   → [transcribe]        Faster-Whisper + Pyannote; ad spans skipped in exclude mode
+   → [chunk_analyze]     speakers, structural parts, topics
+   → [deferred_resolve]  names still marked unknown
    → [resolve_hosts]     match identified hosts vs. station schedule
-   → [structural_segment] interview / host_talk / unknown Parts
-   → [thematic]          ThematicAnalyzer per Part (topics, entities, hate)
+   → [enrich_parts]      stance, hate score, named Q&A
    → [store]             persist to SQLite / PostgreSQL
    → [dashboard]         Streamlit
 ```
@@ -107,6 +108,48 @@ result = transcriber.transcribe_file("episode.mp3", language="he")
 print(f"{result.duration/60:.1f} min, {len(result.segments)} segments")
 ```
 
+### Skip advertisements
+
+Audio-level ad detection is **off by default**, so a normal pipeline run is unchanged. Turn it on only after the weights below are on disk. The detector was trained on Israeli radio (103FM, GLZ, Kan Bet). On a manual 103FM gold hour it scored F1 0.93, caught 96% of ad time, and removed about 1.5% of show content.
+
+Label rules the thresholds assume (do not retune them to "catch more ads"):
+
+- Public-service announcements and sponsored news intros **are** ads.
+- Station IDs and station promos **are not** ads.
+- Entering an ad takes a score of at least **0.97 for 2 seconds**. Leaving takes **4 seconds under 0.728**. A fingerprint hit on a known spot can force "ad". The late enter leaves a few seconds of the break in the transcript; the slow exit is what trims a little content after the break. That tradeoff is intentional.
+
+```bash
+# Classifier + optional fingerprint library, from the private AdSkipper repo
+# https://github.com/shimonShouei/adskipper  (models/ad_clf.pkl ~58KB, models/fp_library.pkl ~6MB)
+export AD_CLASSIFIER_PATH=/path/to/adskipper/models/ad_clf.pkl
+export AD_FINGERPRINT_PATH=/path/to/adskipper/models/fp_library.pkl   # optional
+
+# Frozen PANNs CNN14 checkpoint (not in this repo). panns_inference also
+# looks in ~/panns_data/ if you download it there under this exact name.
+# https://zenodo.org/records/3987831
+wget -O "$HOME/panns_data/Cnn14_mAP=0.431.pth" \
+  "https://zenodo.org/records/3987831/files/Cnn14_mAP%3D0.431.pth?download=1"
+export AD_PANNS_CHECKPOINT="$HOME/panns_data/Cnn14_mAP=0.431.pth"
+
+# torch comes from the conda env above. Then:
+pip install panns-inference   # or: pip install -e ".[ads]"
+
+export AD_DETECTION_ENABLED=true
+export AD_DETECTION_MODE=exclude   # exclude = don't send ad audio to Whisper
+                                   # mark    = transcribe everything, then drop
+                                   #           segments that are mostly inside an ad
+```
+
+`fp_library.pkl` is optional. If the path is empty or the file is missing, the classifier and hysteresis still run. If the classifier or the PANNs checkpoint is missing, the pipeline logs a warning and transcribes the full recording.
+
+Preview intervals without running the rest of the pipeline:
+
+```bash
+python scripts/detect_ads.py data/103fm_hour.mp3
+```
+
+Create the `ad_intervals` table before the first enabled run (`python scripts/init_db.py` or `alembic upgrade head`).
+
 ### Chunk long recordings
 
 ```python
@@ -121,6 +164,7 @@ chunks = chunk_audio("long_recording.mp3", chunk_duration_seconds=1500, overlap_
 talk_show_analyzer/
 ├── src/talk_show_analyzer/
 │   ├── config.py                   # Pydantic settings (env vars)
+│   ├── ads/                        # Optional AdSkipper ad intervals (before transcription)
 │   ├── recorder/
 │   │   ├── capture.py              # Live stream recording via ffmpeg
 │   │   ├── downloader.py           # Download recorded episodes by URL
