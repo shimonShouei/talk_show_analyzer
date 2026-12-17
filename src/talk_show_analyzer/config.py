@@ -54,6 +54,33 @@ class Settings(BaseSettings):
     reference_registry_path: str = "data/voice_samples/registry.json"
     reference_match_threshold: float = 0.75  # cosine similarity threshold
 
+    # Audio ad detection (AdSkipper). Off by default: the pipeline is unchanged
+    # when this is false or when the weights are not installed.
+    # mode=exclude skips ad audio before Whisper; mode=mark transcribes the
+    # whole file and then drops segments that fall mostly inside an ad.
+    ad_detection_enabled: bool = False
+    ad_detection_mode: str = "exclude"
+    ad_classifier_path: str = ""  # ad_clf.pkl from shimonShouei/adskipper
+    ad_fingerprint_path: str = ""  # optional fp_library.pkl; classifier-only if missing
+    ad_panns_checkpoint: str = ""  # Cnn14_mAP=0.431.pth
+    ad_panns_device: str = "cpu"
+    ad_panns_threads: int = 2
+    ad_panns_batch_size: int = 8
+    # None → classifier pickle cfg, then the deployed defaults
+    # (thr_on 0.97, thr_off 0.728, smooth 7, enter 2s, exit 4s).
+    ad_thr_on: Optional[float] = None
+    ad_thr_off: Optional[float] = None
+    ad_smooth: Optional[int] = None
+    ad_enter_seconds: Optional[float] = None
+    ad_exit_seconds: Optional[float] = None
+    ad_fp_hold_seconds: Optional[float] = None
+    ad_fp_min_votes: Optional[int] = None
+    ad_fp_max_tail_seconds: Optional[float] = None
+    ad_fp_buffer_seconds: Optional[float] = None
+    # Drop a transcript segment in mark mode when at least this fraction
+    # of it overlaps an ad. 0.5 keeps segments that are mostly show content.
+    ad_segment_drop_overlap: float = 0.5
+
     @field_validator("pyannote_num_speakers", mode="before")
     @classmethod
     def validate_num_speakers(cls, v):
@@ -61,6 +88,35 @@ class Settings(BaseSettings):
         if v == "" or v is None:
             return None
         return int(v) if v else None
+
+    @field_validator("ad_detection_mode", mode="before")
+    @classmethod
+    def validate_ad_detection_mode(cls, v):
+        if v is None or v == "":
+            return "exclude"
+        mode = str(v).strip().lower()
+        if mode not in {"exclude", "mark"}:
+            raise ValueError("ad_detection_mode must be 'exclude' or 'mark'")
+        return mode
+
+    @field_validator(
+        "ad_thr_on",
+        "ad_thr_off",
+        "ad_smooth",
+        "ad_enter_seconds",
+        "ad_exit_seconds",
+        "ad_fp_hold_seconds",
+        "ad_fp_min_votes",
+        "ad_fp_max_tail_seconds",
+        "ad_fp_buffer_seconds",
+        mode="before",
+    )
+    @classmethod
+    def blank_ad_override_is_none(cls, v):
+        """Empty env vars mean 'use the deployed / pickle default'."""
+        if v is None or v == "":
+            return None
+        return v
 
     class Config:
         env_file = ".env"

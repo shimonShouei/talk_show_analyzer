@@ -47,6 +47,12 @@ slurm_logs/
 # Test outputs
 test_output/
 
+# Ad-detector weights. Download separately; see README "Skip advertisements".
+*.pth
+*.pt
+ad_clf.pkl
+fp_library.pkl
+
 # NFS turds
 .nfs*
 

@@ -21,6 +21,7 @@ def _make_orchestrator() -> PipelineOrchestrator:
     """Build an orchestrator without invoking Transcriber.__init__ (needs GPU/model)."""
     orch = PipelineOrchestrator.__new__(PipelineOrchestrator)
     from talk_show_analyzer.identification.host_resolver import HostResolver
+
     orch.host_resolver = HostResolver(
         schedule_fetcher=lambda station, when: ScheduledShow(
             station=station,
@@ -82,11 +83,11 @@ def test_step_structural_segment_produces_parts():
     assert parts[0].type == PartType.INTERVIEW
 
 
-def test_orchestrator_steps_contain_new_stages():
-    """resolve_hosts and structural_segment must appear between identify_speakers and thematic."""
+def test_orchestrator_steps_place_ad_detection_before_transcription():
+    """Ad detection sits between recording and transcription; later stages follow."""
     steps = PipelineOrchestrator.STEPS
-    assert "resolve_hosts" in steps
-    assert "structural_segment" in steps
-    assert steps.index("identify_speakers") < steps.index("resolve_hosts")
-    assert steps.index("resolve_hosts") < steps.index("structural_segment")
-    assert steps.index("structural_segment") < steps.index("thematic")
+    assert steps.index("record") < steps.index("detect_ads") < steps.index("transcribe")
+    assert steps.index("transcribe") < steps.index("chunk_analyze")
+    assert steps.index("chunk_analyze") < steps.index("deferred_resolve")
+    assert steps.index("deferred_resolve") < steps.index("resolve_hosts")
+    assert steps.index("resolve_hosts") < steps.index("enrich_parts") < steps.index("store")
